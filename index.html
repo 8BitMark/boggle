@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Boggle</title>
+<style>
+  :root { --bg:#14213d; --tile:#fdf6e3; --accent:#fca311; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; user-select:none; -webkit-user-select:none; }
+  html,body { margin:0; height:100%; background:var(--bg); color:#fff;
+    font-family:-apple-system,system-ui,sans-serif; overscroll-behavior:none; }
+  body { display:flex; flex-direction:column; align-items:center; justify-content:space-between;
+    padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 16px); }
+  #timer { font-size:22vw; font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:2px; }
+  #timer.low { color:#ff4d4d; }
+  #timer.done { animation:flash .6s infinite alternate; }
+  @keyframes flash { to { opacity:.25; } }
+  #board { width:min(92vw,60vh); aspect-ratio:1; display:grid;
+    grid-template-columns:repeat(4,1fr); gap:2.5vw; transition:transform .3s; }
+  #board.hidden .tile { color:transparent; }
+  .tile { background:var(--tile); color:#222; border-radius:14px; display:flex;
+    align-items:center; justify-content:center; font-size:15vw; font-weight:800;
+    box-shadow:0 4px 0 #b8ad90; transition:transform .3s; }
+  .controls { display:flex; gap:12px; width:100%; max-width:480px; }
+  button { flex:1; padding:18px 0; font-size:20px; font-weight:700; border:0;
+    border-radius:14px; background:var(--accent); color:#14213d; }
+  button.secondary { background:#2b3a67; color:#fff; }
+  select { font-size:18px; padding:10px; border-radius:10px; border:0; }
+  .row { display:flex; gap:10px; align-items:center; font-size:16px; }
+</style>
+</head>
+<body>
+  <div>
+    <div id="timer">3:00</div>
+    <div class="row" style="justify-content:center">
+      <label for="len">Time</label>
+      <select id="len">
+        <option value="120">2 min</option>
+        <option value="180" selected>3 min</option>
+        <option value="240">4 min</option>
+        <option value="300">5 min</option>
+      </select>
+      <label><input type="checkbox" id="size5"> 5×5</label>
+    </div>
+  </div>
+
+  <div id="board"></div>
+
+  <div class="controls">
+    <button id="shake">Shake</button>
+    <button id="pause" class="secondary">Pause</button>
+  </div>
+
+<script>
+const DICE4 = ["AAEEGN","ELRTTY","AOOTTW","ABBJOO","EHRTVW","CIMOTU","DISTTY","EIOSST",
+  "DELRVY","ACHOPS","HIMNQU","EEINSU","EEGHNW","AFFKPS","HLNNRZ","DEILRX"];
+const DICE5 = ["AAAFRS","AAEEEE","AAFIRS","ADENNN","AEEEEM","AEEGMU","AEGMNN","AFIRSY",
+  "BJKQXZ","CCENST","CEIILT","CEILPT","CEIPST","DDHNOT","DHHLOR","DHLNOR","DHLNOR",
+  "EIIITT","EMOTTT","ENSSSU","FIPRSY","GORRVW","HIPRRY","NOOTUW","OOOTTU"];
+
+const board = document.getElementById('board');
+const timerEl = document.getElementById('timer');
+const lenSel = document.getElementById('len');
+const size5 = document.getElementById('size5');
+const pauseBtn = document.getElementById('pause');
+let remaining = 180, endAt = 0, tick = null, paused = false, wake = null, audioCtx = null;
+
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
+
+function render(){
+  const n = size5.checked ? 5 : 4;
+  const dice = shuffle([...(n===5?DICE5:DICE4)]);
+  board.style.gridTemplateColumns = `repeat(${n},1fr)`;
+  board.innerHTML = '';
+  dice.forEach(d => {
+    const face = d[Math.floor(Math.random()*6)];
+    const t = document.createElement('div');
+    t.className = 'tile';
+    t.style.fontSize = n===5 ? '12vw' : '15vw';
+    t.style.transform = `rotate(${[0,90,180,270][Math.floor(Math.random()*4)]}deg)`;
+    t.textContent = face === 'Q' ? 'Qu' : face;
+    board.appendChild(t);
+  });
+}
+
+function fmt(s){ return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0'); }
+function show(){ timerEl.textContent = fmt(Math.max(0,Math.ceil(remaining))); 
+  timerEl.classList.toggle('low', remaining<=10 && remaining>0); }
+
+function beep(freq=880, dur=0.25, count=1){
+  try {
+    audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
+    for(let i=0;i<count;i++){
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination);
+      const st = audioCtx.currentTime + i*(dur+0.1);
+      g.gain.setValueAtTime(0.4, st); g.gain.exponentialRampToValueAtTime(0.001, st+dur);
+      o.start(st); o.stop(st+dur);
+    }
+  } catch(e){}
+}
+
+async function keepAwake(on){
+  try {
+    if(on && 'wakeLock' in navigator) wake = await navigator.wakeLock.request('screen');
+    else if(wake){ wake.release(); wake = null; }
+  } catch(e){}
+}
+
+function run(){
+  clearInterval(tick);
+  endAt = Date.now() + remaining*1000;
+  tick = setInterval(()=>{
+    remaining = (endAt - Date.now())/1000;
+    show();
+    if(remaining <= 0){
+      clearInterval(tick); remaining = 0; show();
+      timerEl.classList.add('done');
+      beep(660, 0.3, 3);
+      if(navigator.vibrate) navigator.vibrate([300,100,300,100,300]);
+      keepAwake(false);
+      pauseBtn.textContent = 'Pause';
+    }
+  }, 100);
+}
+
+function newGame(){
+  timerEl.classList.remove('done');
+  paused = false; pauseBtn.textContent = 'Pause';
+  remaining = parseInt(lenSel.value);
+  render(); board.classList.add('hidden'); show();
+  let c = 3; timerEl.textContent = c;
+  clearInterval(tick);
+  const cd = setInterval(()=>{
+    c--;
+    if(c>0){ timerEl.textContent = c; beep(520,0.1); }
+    else { clearInterval(cd); board.classList.remove('hidden'); beep(900,0.3); keepAwake(true); show(); run(); }
+  }, 1000);
+  beep(520,0.1);
+}
+
+pauseBtn.onclick = () => {
+  if(remaining<=0) return;
+  if(!paused){ clearInterval(tick); paused = true; board.classList.add('hidden'); pauseBtn.textContent='Resume'; }
+  else { paused = false; board.classList.remove('hidden'); pauseBtn.textContent='Pause'; run(); }
+};
+document.getElementById('shake').onclick = newGame;
+lenSel.onchange = size5.onchange = newGame;
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && !paused && remaining>0 && tick) keepAwake(true); });
+
+render(); show();
+</script>
+</body>
+</html>
